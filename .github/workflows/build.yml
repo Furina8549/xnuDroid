@@ -1,0 +1,72 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: android14-6.1
+            image: ghcr.io/ylarod/ddk-min:android14-6.1
+          - kernel: android16-6.12
+            image: ghcr.io/ylarod/ddk-min:android16-6.12
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch LKM deps
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/Dere3046/KMSDK.git .sdk
+          sh .sdk/scripts/deploy-deps.sh "$PWD"
+
+      - name: Pull DDK image
+        run: docker pull "${{ matrix.image }}"
+
+      - name: Build fki.ko
+        run: |
+          docker run --rm -v "$PWD":/src -w /src \
+            -e KDIR=/opt/ddk/kdir/${{ matrix.kernel }} \
+            "${{ matrix.image }}" \
+            sh -c 'make VER=${{ matrix.kernel }}'
+
+      - name: Build xnu.ko
+        run: |
+          docker run --rm -v "$PWD":/src -w /src/noGPL \
+            -e KDIR=/opt/ddk/kdir/${{ matrix.kernel }} \
+            "${{ matrix.image }}" \
+            sh -c 'make VER=${{ matrix.kernel }}'
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p dist/${{ matrix.kernel }}
+          cp out/${{ matrix.kernel }}/fki.ko dist/${{ matrix.kernel }}/
+          cp noGPL/out/${{ matrix.kernel }}/xnu.ko dist/${{ matrix.kernel }}/
+          cp out/${{ matrix.kernel }}/Module.symvers dist/${{ matrix.kernel }}/fki-Module.symvers
+          for f in dist/${{ matrix.kernel }}/*; do
+            echo "== $f"
+            strings "$f" 2>/dev/null | grep -E '^(vermagic|name)=' || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnuDroid-${{ matrix.kernel }}
+          path: dist/${{ matrix.kernel }}/*
+
+      - name: Publish release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ matrix.kernel }}/*
+          fail_on_unmatched_files: false
